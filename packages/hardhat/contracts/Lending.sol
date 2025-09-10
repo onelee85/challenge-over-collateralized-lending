@@ -13,6 +13,8 @@ error Lending__RepayingFailed();
 error Lending__PositionSafe();
 error Lending__NotLiquidatable();
 error Lending__InsufficientLiquidatorCorn();
+error Lending__LiquidationFailed();
+error Lending__InsufficientLiquidatorAllowance();
 
 contract Lending is Ownable {
     uint256 private constant COLLATERAL_RATIO = 120; // 120% collateralization required
@@ -45,52 +47,125 @@ contract Lending is Ownable {
     /**
      * @notice Allows users to add collateral to their account
      */
-    function addCollateral() public payable {}
+    function addCollateral() public payable {
+        // It should revert with Lending_InvalidAmount() if somebody calls it without value.
+        if (msg.value == 0) {
+            revert Lending__InvalidAmount();
+        }
+
+        //It needs to record any value that gets sent to it as being collateral posted by the sender into an existing mapping called s_userCollateral.
+        s_userCollateral[msg.sender] += msg.value;
+
+        //Let's also emit the CollateralAdded event with depositor address, amount they deposited and the i_cornDEX.currentPrice() which is the current value of ETH in CORN.
+        emit CollateralAdded(msg.sender, msg.value, i_cornDEX.currentPrice());
+    }
 
     /**
      * @notice Allows users to withdraw collateral as long as it doesn't make them liquidatable
      * @param amount The amount of collateral to withdraw
      */
-    function withdrawCollateral(uint256 amount) public {}
+    function withdrawCollateral(uint256 amount) public {
+        //Let's revert with Lending_InvalidAmount() right at the start if someone attempts to use the function with the amount parameter set to 0. We also want to revert if the sender doesn't have the amount of collateral they are requesting.
+        if (amount == 0) {
+            revert Lending__InvalidAmount();
+        }
+        if (s_userCollateral[msg.sender] < amount) {
+            revert Lending__InvalidAmount();
+        }
+        //reduce the sender's collateral (in the mapping) and send it back to their address.
+        s_userCollateral[msg.sender] -= amount;
+        //should add a _validatePosition check to make sure that never happens.
+        // You should add it after the s_userCollateral mapping is updated so that it is checking the final state instead of the current state. Skip the check if they don't have any borrowed CORN.
+        if (s_userBorrowed[msg.sender] > 0) {
+            _validatePosition(msg.sender);
+        }
+        (bool success,) = msg.sender.call{value: amount}("");
+        if (!success) {
+            revert Lending__TransferFailed();
+        }
+        emit CollateralWithdrawn(msg.sender, amount, i_cornDEX.currentPrice());
+    }
 
     /**
      * @notice Calculates the total collateral value for a user based on their collateral balance
      * @param user The address of the user to calculate the collateral value for
      * @return uint256 The collateral value
      */
-    function calculateCollateralValue(address user) public view returns (uint256) {}
+    function calculateCollateralValue(address user) public view returns (uint256) {
+        return s_userCollateral[user] * i_cornDEX.currentPrice() / 1e18;
+    }
 
     /**
      * @notice Calculates the position ratio for a user to ensure they are within safe limits
      * @param user The address of the user to calculate the position ratio for
      * @return uint256 The position ratio
      */
-    function _calculatePositionRatio(address user) internal view returns (uint256) {}
+    function _calculatePositionRatio(address user) internal view returns (uint256) {
+        uint256 borrowedAmount = s_userBorrowed[user]; // Get user's borrowed amount
+        uint256 collateralValue = calculateCollateralValue(user); // Calculate user's collateral value
+        if (borrowedAmount == 0) return type(uint256).max; // Return max if no corn is borrowed
+        return (collateralValue * 1e18) / borrowedAmount; // Calculate position ratio
+    }
 
     /**
      * @notice Checks if a user's position can be liquidated
      * @param user The address of the user to check
      * @return bool True if the position is liquidatable, false otherwise
      */
-    function isLiquidatable(address user) public view returns (bool) {}
+    function isLiquidatable(address user) public view returns (bool) {
+        uint256 positionRatio = _calculatePositionRatio(user); // Calculate user's position ratio
+        return (positionRatio * 100) < COLLATERAL_RATIO * 1e18; // Check if position is unsafe
+    }
 
     /**
      * @notice Internal view method that reverts if a user's position is unsafe
      * @param user The address of the user to validate
      */
-    function _validatePosition(address user) internal view {}
+    function _validatePosition(address user) internal view {
+        if (isLiquidatable(user)) {
+            revert Lending__UnsafePositionRatio();
+        }
+    }
 
     /**
      * @notice Allows users to borrow corn based on their collateral
      * @param borrowAmount The amount of corn to borrow
      */
-    function borrowCorn(uint256 borrowAmount) public {}
+    function borrowCorn(uint256 borrowAmount) public {
+        // It should revert with Lending_InvalidAmount() if somebody calls it without a borrowAmount.
+        if (borrowAmount == 0) {
+            revert Lending__InvalidAmount();
+        }
+        // It should add the borrowed amount to the user's balance in the s_userBorrowed mapping.
+        s_userBorrowed[msg.sender] += borrowAmount;
+        //It should validate the user's position (_validatePosition) so that it reverts if they are attempting to borrow more than they are allowed.
+        _validatePosition(msg.sender);
+        //Then it should use the CORN token's transferFrom function to move the tokens to the user's address.
+        bool success = i_corn.transfer(msg.sender, borrowAmount); // Send borrowed corn to user
+        if (!success) {
+            revert Lending__BorrowingFailed(); // Revert if transfer fails
+        }
+        //ou should also emit the AssetBorrowed event.
+        emit AssetBorrowed(msg.sender, borrowAmount, i_cornDEX.currentPrice());
+    }
 
     /**
      * @notice Allows users to repay corn and reduce their debt
      * @param repayAmount The amount of corn to repay
      */
-    function repayCorn(uint256 repayAmount) public {}
+    function repayCorn(uint256 repayAmount) public {
+        //Revert with Lending_InvalidAmount if the repayAmount is 0 or if it is more than the user has borrowed.
+        if (repayAmount == 0 || repayAmount > s_userBorrowed[msg.sender]) {
+            revert Lending__InvalidAmount();
+        }
+        //Subtract the amount from the s_userBorrowed mapping. Then use the CORN token's transferFrom function to remove the CORN from the borrower's wallet back to the Lending contract.
+        s_userBorrowed[msg.sender] -= repayAmount;
+        bool success = i_corn.transferFrom(msg.sender, address(this), repayAmount); // Take CORN from user
+        if (!success) {
+            revert Lending__RepayingFailed(); // Revert if burning fails
+        }
+        emit AssetRepaid(msg.sender, repayAmount, i_cornDEX.currentPrice());
+    }
 
     /**
      * @notice Allows liquidators to liquidate unsafe positions
@@ -98,5 +173,85 @@ contract Lending is Ownable {
      * @dev The caller must have enough CORN to pay back user's debt
      * @dev The caller must have approved this contract to transfer the debt
      */
-    function liquidate(address user) public {}
+    function liquidate(address user) public {
+        //let's make sure to revert if the user's position is not liquidatable with Lending__NotLiquidatable
+        if (!isLiquidatable(user)) {
+            revert Lending__NotLiquidatable();
+        }
+        uint256 userDebt = s_userBorrowed[user]; // Get user's borrowed amount
+        //Also, Let's make sure the caller has enough CORN to liquidate the borrower's position. If they don't, revert with Lending__InsufficientLiquidatorCorn.
+        if (i_corn.balanceOf(msg.sender) < userDebt) {
+            revert Lending__InsufficientLiquidatorCorn();
+        }
+        // 授权检查
+        if (i_corn.allowance(msg.sender, address(this)) < userDebt) {
+            revert Lending__InsufficientLiquidatorAllowance();
+        }
+
+        uint256 userCollateral = s_userCollateral[user]; // Get user's collateral balance
+        uint256 collateralValue = calculateCollateralValue(user); // Calculate user's collateral value
+        //Let's transfer the CORN to this contract from the liquidator. (transferFrom).
+        bool success = i_corn.transferFrom(msg.sender, address(this), userDebt); // Take CORN from liquidator
+        if (!success) {
+            revert Lending__LiquidationFailed(); // Revert if transfer fails
+        }
+
+        //Clear the borrower's debt completely.
+        s_userBorrowed[user] = 0;
+        // calculate collateral to purchase (maintain the ratio of debt to collateral value)
+        uint256 collateralPurchased = (userDebt * userCollateral) / collateralValue;
+        uint256 liquidatorReward = (collateralPurchased * LIQUIDATOR_REWARD) / 100;
+        uint256 amountForLiquidator = collateralPurchased + liquidatorReward;
+        amountForLiquidator = amountForLiquidator > userCollateral ? userCollateral : amountForLiquidator; // Ensure we don't exceed user's collateral
+
+        s_userCollateral[user] = userCollateral - amountForLiquidator;
+
+        // transfer 110% of the collateral needed to cover the debt to the liquidator
+        (bool success2,) = payable(msg.sender).call{value: amountForLiquidator}("");
+        if (!success2) {
+            revert Lending__TransferFailed();
+        }
+
+        emit Liquidation(user, msg.sender, amountForLiquidator, userDebt, i_cornDEX.currentPrice());
+    }
+
+    function flashLoan(IFlashLoanRecipient _recipient, uint256 _amount, address _extraParam) public {
+        // Send the loan to the recipient - No collateral is required since it gets repaid all in the same transaction
+        i_corn.transfer(address(_recipient), _amount);
+
+        // Execute the operation
+        bool success = _recipient.executeOperation(_amount, msg.sender, _extraParam);
+        require(success, "Operation was unsuccessful");
+
+        // Get the loan back - Should revert if it doesn't have enough
+        i_corn.transferFrom(address(_recipient), address(this), _amount);
+    }
+
+    function getMaxBorrowAmount(uint256 ethCollateralAmount) public view returns (uint256) {
+        if (ethCollateralAmount == 0) return 0;
+
+        // Calculate collateral value in CORN terms
+        uint256 collateralValue = (ethCollateralAmount * i_cornDEX.currentPrice()) / 1e18;
+
+        // Calculate max borrow amount while maintaining the required collateral ratio
+        return (collateralValue * 100) / COLLATERAL_RATIO;
+    }
+
+    function getMaxWithdrawableCollateral(address user) public view returns (uint256) {
+        uint256 borrowedAmount = s_userBorrowed[user];
+        uint256 userCollateral = s_userCollateral[user];
+        if (borrowedAmount == 0) return userCollateral;
+
+        uint256 maxBorrowedAmount = getMaxBorrowAmount(userCollateral);
+        if (borrowedAmount == maxBorrowedAmount) return 0;
+
+        uint256 potentialBorrowingAmount = maxBorrowedAmount - borrowedAmount;
+        uint256 ethValueOfPotentialBorrowingAmount = (potentialBorrowingAmount * 1e18) / i_cornDEX.currentPrice();
+
+        return (ethValueOfPotentialBorrowingAmount * COLLATERAL_RATIO) / 100;
+    }
+}
+
+interface IFlashLoanRecipient {
+    function executeOperation(uint256 amount, address initiator, address extraParam) external returns (bool);
 }
